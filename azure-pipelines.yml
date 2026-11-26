@@ -1,0 +1,395 @@
+# AiSOC Azure DevOps Pipeline
+# Build, test, and deploy AiSOC to Azure Container Apps
+# 
+# This pipeline:
+# 1. Builds Docker images for all services
+# 2. Pushes them to Azure Container Registry
+# 3. Deploys to Azure Container Apps via Terraform
+# 4. Runs smoke tests
+#
+# Prerequisites:
+# - Azure DevOps project connected to your GitHub/Azure repo
+# - Azure Container Registry created (or use Terraform to create it)
+# - Azure subscription service connection configured
+# - Terraform state backend configured (optional but recommended)
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - services/**
+      - apps/web/**
+      - packages/**
+      - infra/terraform/azure/**
+      - azure-pipelines.yml
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  # Docker image repository prefix
+  REGISTRY: $(ACR_LOGIN_SERVER)
+  # Terraform version
+  TERRAFORM_VERSION: '1.5'
+  # Azure subscription details (configure as pipeline secrets)
+  AZURE_SUBSCRIPTION: $(AZURE_SUBSCRIPTION_ID)
+  AZURE_LOCATION: eastus
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Build Docker Images
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: 'Build Docker Images'
+    jobs:
+      - job: BuildImages
+        displayName: 'Build and push to ACR'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: AzureCLI@2
+            displayName: 'Login to ACR'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az acr login --name $(ACR_NAME)
+
+          # Build API service
+          - task: Docker@2
+            displayName: 'Build and push API image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-api'
+              command: 'build'
+              Dockerfile: 'services/api/Dockerfile'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+              arguments: |
+                --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+                --build-arg VCS_REF=$(Build.SourceVersion)
+
+          - task: Docker@2
+            displayName: 'Push API image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-api'
+              command: 'push'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+
+          # Build Web service
+          - task: Docker@2
+            displayName: 'Build and push Web image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-web'
+              command: 'build'
+              Dockerfile: 'apps/web/Dockerfile'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+
+          - task: Docker@2
+            displayName: 'Push Web image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-web'
+              command: 'push'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+
+          # Build Ingest service
+          - task: Docker@2
+            displayName: 'Build and push Ingest image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-ingest'
+              command: 'build'
+              Dockerfile: 'services/ingest/Dockerfile'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+
+          - task: Docker@2
+            displayName: 'Push Ingest image'
+            inputs:
+              containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+              repository: 'aisoc-ingest'
+              command: 'push'
+              tags: |
+                $(Build.BuildId)
+                latest
+                $(Build.SourceBranchName)
+
+          # Optional: Build other services (Fusion, Agents, etc.)
+          # Uncomment if deploying full CORE profile
+          # - task: Docker@2
+          #   displayName: 'Build and push Fusion image'
+          #   inputs:
+          #     containerRegistry: '$(AZURE_SERVICE_CONNECTION)'
+          #     repository: 'aisoc-fusion'
+          #     command: 'build'
+          #     Dockerfile: 'services/fusion/Dockerfile'
+          #     tags: |
+          #       $(Build.BuildId)
+          #       latest
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Validate Infrastructure as Code
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: ValidateInfra
+    displayName: 'Validate Infrastructure'
+    dependsOn: []  # Can run in parallel with Build
+    jobs:
+      - job: TerraformValidate
+        displayName: 'Terraform Validate'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(TERRAFORM_VERSION)
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform fmt -check'
+            inputs:
+              provider: 'azurerm'
+              command: 'custom'
+              customCommand: 'fmt'
+              customCommandOptions: '-check -recursive'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform init (validate)'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+              backendServiceArm: '$(AZURE_SERVICE_CONNECTION)'
+              backendAzureRmResourceGroupName: '$(TERRAFORM_STATE_RG)'
+              backendAzureRmStorageAccountName: '$(TERRAFORM_STATE_SA)'
+              backendAzureRmContainerName: 'tfstate'
+              backendAzureRmKey: 'azure.tfstate'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform validate'
+            inputs:
+              provider: 'azurerm'
+              command: 'validate'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Run Tests (Optional)
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: Test
+    displayName: 'Run Tests'
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: UnitTests
+        displayName: 'Unit Tests'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.11'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r services/api/requirements.lock
+            displayName: 'Install dependencies'
+
+          - script: |
+              cd services/api
+              pytest tests/ -v --junit-xml=$(Build.ArtifactStagingDirectory)/junit.xml
+            displayName: 'Run pytest'
+            continueOnError: true
+
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: '$(Build.ArtifactStagingDirectory)/junit.xml'
+              testRunTitle: 'Unit Tests'
+            condition: always()
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Deploy to Dev Environment
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn:
+      - Build
+      - ValidateInfra
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    jobs:
+      - deployment: DeployDev
+        displayName: 'Deploy to Azure (Dev)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'AiSOC-Dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform'
+                  inputs:
+                    terraformVersion: $(TERRAFORM_VERSION)
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform init'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'init'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    backendServiceArm: '$(AZURE_SERVICE_CONNECTION)'
+                    backendAzureRmResourceGroupName: '$(TERRAFORM_STATE_RG)'
+                    backendAzureRmStorageAccountName: '$(TERRAFORM_STATE_SA)'
+                    backendAzureRmContainerName: 'tfstate'
+                    backendAzureRmKey: 'dev.tfstate'
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform plan'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'plan'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+                    commandOptions: |
+                      -var="environment=dev"
+                      -var="api_image=$(REGISTRY)/aisoc-api:$(Build.BuildId)"
+                      -var="web_image=$(REGISTRY)/aisoc-web:$(Build.BuildId)"
+                      -var="ingest_image=$(REGISTRY)/aisoc-ingest:$(Build.BuildId)"
+                      -out tfplan
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform apply'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'apply'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+                    commandOptions: 'tfplan'
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 5: Deploy to Prod Environment
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn:
+      - Build
+      - ValidateInfra
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to Azure (Prod)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'AiSOC-Prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform'
+                  inputs:
+                    terraformVersion: $(TERRAFORM_VERSION)
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform init'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'init'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    backendServiceArm: '$(AZURE_SERVICE_CONNECTION)'
+                    backendAzureRmResourceGroupName: '$(TERRAFORM_STATE_RG)'
+                    backendAzureRmStorageAccountName: '$(TERRAFORM_STATE_SA)'
+                    backendAzureRmContainerName: 'tfstate'
+                    backendAzureRmKey: 'prod.tfstate'
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform plan'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'plan'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+                    commandOptions: |
+                      -var="environment=prod"
+                      -var="api_image=$(REGISTRY)/aisoc-api:$(Build.BuildId)"
+                      -var="web_image=$(REGISTRY)/aisoc-web:$(Build.BuildId)"
+                      -var="ingest_image=$(REGISTRY)/aisoc-ingest:$(Build.BuildId)"
+                      -var="postgres_sku=GP_Standard_D4s_v3"
+                      -var="redis_sku=Standard C2"
+                      -out tfplan
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform apply (requires approval)'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'apply'
+                    workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+                    environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+                    commandOptions: 'tfplan'
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 6: Post-Deployment Validation (Optional)
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: PostDeployTest
+    displayName: 'Post-Deployment Tests'
+    dependsOn: DeployProd
+    condition: succeeded()
+    jobs:
+      - job: SmokeTests
+        displayName: 'Run Smoke Tests'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.11'
+
+          - script: |
+              pip install requests pytest
+            displayName: 'Install test dependencies'
+
+          - script: |
+              # Get API endpoint from Terraform outputs
+              API_URL=$(terraform output -raw api_url)
+              WEB_URL=$(terraform output -raw web_url)
+              
+              # Run smoke tests
+              python scripts/smoke_test.py --api-url=$API_URL --web-url=$WEB_URL
+            displayName: 'Run smoke tests'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/infra/terraform/azure'
+            continueOnError: true
